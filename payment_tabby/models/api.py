@@ -144,22 +144,26 @@ class TabbyAPI:
                 _logger.error('Merchant code %s not found when unregistering webhook.', mcode)
                 continue
 
-            hook = next((h for h in hooks if h['url'] == webhook_url), None)
+            hook = next((h for h in hooks if h.get('url') == webhook_url), None)
             if hook:
                 _logger.info('Unregistering webhook for mcode %s: %s, %s', mcode, webhook_url, hook)
                 self.delete_webhook(hook.get('id'), mcode)
 
     def isNotAuthorized(self, response):
-        return hasattr(response, 'errorType') and response.errorType in ['not_authorized', 'not_found']
+        if isinstance(response, dict):
+            return response.get('errorType') in ['not_authorized', 'not_found']
+        return getattr(response, 'errorType', None) in ['not_authorized', 'not_found']
 
     def getIsTest(self):
         return self.secret_key.startswith('sk_test_')
 
     def get_webhooks(self, mcode):
         webhooks = self._request("GET", f"v1/webhooks", mcode=mcode)
-        if not hasattr(webhooks, 'error') and not isinstance(webhooks, list):
-            webhooks = [webhooks]
-        return webhooks
+        if isinstance(webhooks, dict):
+            if webhooks.get('error') or webhooks.get('status') == 'error' or self.isNotAuthorized(webhooks):
+                return webhooks
+            return [webhooks]
+        return webhooks if isinstance(webhooks, list) else []
 
     def register_webhook(self, webhook_url, mcode):
         data = {
