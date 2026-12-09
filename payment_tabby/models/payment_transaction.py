@@ -403,7 +403,7 @@ class PaymentTransaction(models.Model):
         if self.provider_code != 'tabby':
             return super()._apply_updates(payment_data)
 
-        payment = payment_data.get('response')
+        payment = payment_data.get('response') or {}
 
         if payment_data.get('type') == 'void':
             if payment.get('status') == 'CLOSED':
@@ -452,8 +452,13 @@ class PaymentTransaction(models.Model):
                 _logger.info('Transaction %s marked as done.', self.reference)
                 self.env.ref('payment.cron_post_process_payment_tx')._trigger()
         elif status == 'REJECTED':
-            self._set_error()
+            error_msg = _("Sorry, Tabby is unable to approve this purchase. Please use an alternative payment method for your order.")
+            self._set_error(error_msg)
             _logger.info('Transaction %s marked as rejected.', self.reference)
+        elif status == 'EXPIRED':
+            error_msg = _("Your Tabby payment transaction has expired.")
+            self._set_error(error_msg)
+            _logger.info('Transaction %s marked as expired.', self.reference)
         else:
             self._set_error()
             _logger.error('Transaction %s marked as error due to unknown status: %s', self.reference, status)
@@ -471,7 +476,11 @@ class PaymentTransaction(models.Model):
         _logger.info('Tabby cron. Total transactions: %s', len(txs))
 
         for tx in txs:
-            txs._tabby_update_payment_status()
+            tx._tabby_update_payment_status()
+			self.env.cr.commit()
+        except Exception as e:
+            self.env.cr.rollback()
+            _logger.exception('Tabby cron failed for transaction %s: %s', tx.reference, e)
 
     def format(self, currency, amount):
         return f"{amount:.{currency.decimal_places}f}"
