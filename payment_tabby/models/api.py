@@ -72,6 +72,8 @@ class TabbyAPI:
                 "response.status" : response.status_code,
                 "response.error" : ''
             }
+            if mcode:
+                log_data["X-Merchant-Code"] = mcode
             DataDog.ddlog(self.env, 'info', 'api call', data=log_data);
         except requests.exceptions.RequestException as e:
             _logger.error('Tabby API Request Failed: %s', e)
@@ -88,8 +90,10 @@ class TabbyAPI:
                 "response.status" : response.status_code,
                 "response.error" : ''
             }
+            if mcode:
+                log_data["X-Merchant-Code"] = mcode
             DataDog.ddlog(self.env, 'info', 'api call', data=log_data);
-            return {"status": "error", "message": str(e)}
+            return rjson or {"status": "error", "message": str(e)}
 
         try:
             return response.json()

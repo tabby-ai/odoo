@@ -11,32 +11,70 @@ _logger = logging.getLogger(__name__)
 class PaymentTransaction(models.Model):
     _inherit = 'payment.transaction'
 
-    def _get_specific_rendering_values(self, processing_values):
-        """ Return Tabby redirect URL for template rendering. """
-        res = super()._get_specific_rendering_values(processing_values)
-
+    def _get_specific_processing_values(self, processing_values):
+        """Create Tabby session during RPC processing so ValidationError renders cleanly on checkout."""
+        res = super()._get_specific_processing_values(processing_values)
         if self.provider_code != 'tabby':
             return res
 
         session = self._tabby_create_session(processing_values)
 
         if isinstance(session, dict) and session.get('status') == 'created':
-            res['is_available'] = True
-            web_url = session.get('configuration', {}).get('available_products', {}).get('installments')[0].get('web_url')
-            parsed_url = url_parse(web_url)
-            params = url_decode(parsed_url.query)
-            res['api_url'] = web_url
-            res['params'] = params
-
-            self.provider_reference = session.get('payment', {}).get('id', None)
-            self._set_pending()
+            installments = session.get('configuration', {}).get('available_products', {}).get('installments') or []
+            if installments and installments[0].get('web_url'):
+                self.provider_reference = session.get('payment', {}).get('id')
+                self._set_pending()
+                # Pass web_url to _get_specific_rendering_values via processing_values
+                res['tabby_web_url'] = installments[0]['web_url']
+                return res
+            error_msg = _("Tabby did not return a valid checkout URL. Please try again or choose another payment method.")
         else:
-            res['is_available'] = False
-            res['api_url'] = None
-            self._set_error(_("Sorry, Tabby is unable to approve this purchase. Please use an alternative payment method for your order."));
+            error_msg = self._get_tabby_session_error_message(session)
+
+        self._set_error(error_msg)
+        self.env.cr.commit()
+        raise ValidationError(error_msg)
+
+    def _get_specific_rendering_values(self, processing_values):
+        """Return Tabby redirect URL for template rendering."""
+        res = super()._get_specific_rendering_values(processing_values)
+        if self.provider_code != 'tabby':
             return res
 
+        web_url = processing_values.get('tabby_web_url')
+        if web_url:
+            parsed_url = url_parse(web_url)
+            res['is_available'] = True
+            res['api_url'] = web_url
+            res['params'] = url_decode(parsed_url.query)
         return res
+
+    def _get_tabby_session_error_message(self, session):
+        """Map Tabby error JSON to a user-friendly checkout error message."""
+        if not isinstance(session, dict):
+            return _("Unable to connect to Tabby at the moment. Please try again or use an alternative payment method.")
+
+        error_type = str(session.get('errorType') or '').lower()
+        error_detail = session.get('error') or session.get('message') or ''
+        status_code = session.get('status_code') or session.get('code')
+
+        # Handle 401 / unauthorized API credentials
+        if (
+            status_code in (401, 403)
+            or error_type in ('unauthorized', 'forbidden')
+            or 'unauthorized' in str(error_detail).lower()
+        ):
+            return _("Tabby payment configuration error (authentication failed). Please contact the store administrator.")
+
+        # Handle customer credit / eligibility rejection
+        if session.get('status') == 'rejected' or error_type == 'rejected':
+            return _("Sorry, Tabby is unable to approve this purchase. Please use an alternative payment method for your order.")
+
+        # Surface Tabby's error text if available, otherwise fall back to a generic message
+        if isinstance(error_detail, str) and error_detail.strip():
+            return _("Tabby error: %s", error_detail.strip())
+
+        return _("Sorry, Tabby is unable to approve this purchase. Please use an alternative payment method for your order.")
 
     def _tabby_create_session(self, processing_values):
         """ Call Tabby API to create payment session. """
@@ -251,25 +289,33 @@ class PaymentTransaction(models.Model):
         return brand_name
 
     def _send_capture_request(self, amount_to_capture=None):
-        if self.provider_code != 'tabby':
-            if amount_to_capture is None:
-                return super()._send_capture_request()
-            return super()._send_capture_request(amount_to_capture=amount_to_capture)
-
+        """ Override of `payment` to send a capture request to Tabby. """
         self.ensure_one()
+        if amount_to_capture is not None:
+            capture_tx = super()._send_capture_request(amount_to_capture=amount_to_capture)
+        else:
+            capture_tx = super()._send_capture_request()
 
-        api = TabbyAPI.TabbyAPI(provider=self.provider_id, transaction=self)
+        if self.provider_code != 'tabby':
+            return capture_tx
 
+        target_tx = capture_tx or self
+        tabby_payment_id = (
+            target_tx.source_transaction_id.provider_reference
+            if target_tx.source_transaction_id
+            else target_tx.provider_reference
+        )
+        if not tabby_payment_id:
+            raise ValidationError(_("No Tabby payment ID found for this transaction."))
+
+        api = TabbyAPI.TabbyAPI(provider=target_tx.provider_id, transaction=target_tx)
         response = api.capture(
-            self.source_transaction_id.provider_reference if self.source_transaction_id else self.provider_reference,
-            self._get_tabby_capture_data(amount_to_capture)
+            tabby_payment_id,
+            target_tx._get_tabby_capture_data(amount_to_capture),
         )
 
-        payload = {'type': 'capture', 'response': response}
-        if hasattr(self, '_process'):
-            return self._process('tabby', payload)
-        else:
-            return self._apply_updates(payload)
+        target_tx._apply_updates({'type': 'capture', 'response': response})
+        return capture_tx
 
     def _get_tabby_capture_data(self, amount_to_capture=None):
         if self.reference != self.source_transaction_id.reference:
@@ -295,58 +341,60 @@ class PaymentTransaction(models.Model):
         }
 
     def _send_refund_request(self, amount_to_refund=None):
-        if self.provider_code != 'tabby':
-            if amount_to_refund is None:
-                return super()._send_refund_request()
-            return super()._send_refund_request(amount_to_refund=amount_to_refund)
-        auth_txn = self.source_transaction_id
+        """ Override of `payment` to send a refund request to Tabby. """
+        self.ensure_one()
+        if amount_to_refund is not None:
+            refund_tx = super()._send_refund_request(amount_to_refund=amount_to_refund)
+        else:
+            refund_tx = super()._send_refund_request()
 
-        if auth_txn.source_transaction_id:
+        if self.provider_code != 'tabby':
+            return refund_tx
+
+        target_tx = refund_tx or self
+        auth_txn = target_tx.source_transaction_id
+        while auth_txn.source_transaction_id:
             auth_txn = auth_txn.source_transaction_id
 
         if not auth_txn.provider_reference:
             raise ValidationError(_("No Tabby payment ID found for this transaction."))
 
-        refund_amount = abs(amount_to_refund or self.amount)
+        refund_amount = abs(amount_to_refund if amount_to_refund is not None else target_tx.amount)
 
-        self.ensure_one()
-
-        api = TabbyAPI.TabbyAPI(provider=self.provider_id, transaction=self)
-
+        api = TabbyAPI.TabbyAPI(provider=target_tx.provider_id, transaction=target_tx)
         response = api.refund(
             auth_txn.provider_reference,
             {
                 'amount': str(refund_amount),
-                'reason': f"Refund transaction {self.reference}",
-                'reference_id': str(self.reference),
+                'reason': f"Refund transaction {target_tx.reference}",
+                'reference_id': str(target_tx.reference),
             }
         )
 
-        payload = {'type': 'refund', 'response': response}
-        if hasattr(self, '_process'):
-            return self._process('tabby', payload)
+        target_tx._apply_updates({'type': 'refund', 'response': response})
+        return refund_tx
+
+    def _send_void_request(self, amount_to_void=None):
+        """ Override of `payment` to send a void request to Tabby. """
+        self.ensure_one()
+        if amount_to_void is not None:
+            void_tx = super()._send_void_request(amount_to_void=amount_to_void)
         else:
-            return self._apply_updates(payload)
+            void_tx = super()._send_void_request()
 
-    def _send_void_request(self):
         if self.provider_code != 'tabby':
-            return super()._send_void_request()
+            return void_tx
 
-        if not self.source_transaction_id.provider_reference:
+        target_tx = void_tx or self
+        tabby_payment_id = target_tx.source_transaction_id.provider_reference or self.provider_reference
+        if not tabby_payment_id:
             raise ValidationError(_("No Tabby payment ID found for this transaction."))
 
-        self.ensure_one()
+        api = TabbyAPI.TabbyAPI(provider=target_tx.provider_id, transaction=target_tx)
+        response = api.close(tabby_payment_id)
 
-        api = TabbyAPI.TabbyAPI(provider=self.provider_id, transaction=self)
-
-        response = api.close(self.source_transaction_id.provider_reference)
-
-        payload = {'type': 'void', 'response': response}
-        if hasattr(self, '_process'):
-            return self._process('tabby', payload)
-        else:
-            return self._apply_updates(payload)
-
+        target_tx._apply_updates({'type': 'void', 'response': response})
+        return void_tx
 
     def _tabby_update_payment_status(self):
         """ Retrieve payment status from Tabby API. """
@@ -396,46 +444,69 @@ class PaymentTransaction(models.Model):
         if provider_code != 'tabby':
             return super()._extract_reference(provider_code, payment_data)
 
-        return payment_data.get('response', {}).get('meta', {}).get('txref')
+        return (
+            payment_data.get('reference')
+            or payment_data.get('response', {}).get('meta', {}).get('txref')
+        )
+
+    def _process_notification_data(self, notification_data):
+        """Odoo 17 & 18 hook: delegates to `_apply_updates`."""
+        super()._process_notification_data(notification_data)
+        if self.provider_code != 'tabby':
+            return
+        self._apply_updates(notification_data)
 
     def _apply_updates(self, payment_data):
         """Override of `payment' to update the transaction based on the payment data."""
         if self.provider_code != 'tabby':
-            return super()._apply_updates(payment_data)
+            if hasattr(super(), '_apply_updates'):
+                return super()._apply_updates(payment_data)
+            return
 
         payment = payment_data.get('response') or {}
+        req_type = payment_data.get('type')
 
-        if payment_data.get('type') == 'void':
+        if req_type == 'void':
             if payment.get('status') == 'CLOSED':
                 self._set_canceled();
                 self.env.ref('payment.cron_post_process_payment_tx')._trigger()
-                return True
+            else:
+                self._set_error(_("Tabby void request failed (status: %s).", payment.get('status')))
+            return
 
-        if payment_data.get('type') == 'refund':
+        if req_type == 'refund':
             if len(payment.get('refunds', [])):
-                refunds = [r for r in payment.get('refunds', []) if r.get('reference_id') == self.reference]
+                refunds = [
+                    r for r in payment.get('refunds', [])
+                    if r.get('reference_id') == self.reference
+                ]
                 if not refunds:
-                    return False
+                    self._set_error(_("Tabby refund response did not match reference %s.", self.reference))
+                    return
                 self.provider_reference = refunds[0].get('id')
                 self._set_done()
                 self.env.ref('payment.cron_post_process_payment_tx')._trigger()
-                return True
+                return
 
-        if payment_data.get('type') == 'capture':
+        if req_type == 'capture':
             if len(payment.get('captures', [])):
-                captures = [c for c in payment.get('captures', []) if c.get('reference_id') == self.reference]
+                captures = [
+                    c for c in payment.get('captures', [])
+                    if c.get('reference_id') == self.reference
+                ]
                 if not captures:
-                    return False
+                    self._set_error(_("Tabby capture response did not match reference %s.", self.reference))
+                    return
                 if not self.provider_reference:
                     self.provider_reference = captures[0].get('id')
                 self._set_done()
                 self.env.ref('payment.cron_post_process_payment_tx')._trigger()
-                return True
+                return
 
         status = payment.get('status')
         if status == 'error':
             _logger.error('Transaction %s not changed due to Tabby API error response.', self.reference)
-            return False
+            return
         if status == 'CREATED':
             if self.state == 'draft':
                 self._set_pending()
@@ -460,7 +531,7 @@ class PaymentTransaction(models.Model):
             self._set_error(error_msg)
             _logger.info('Transaction %s marked as expired.', self.reference)
         else:
-            self._set_error()
+            self._set_error(_("Received unknown payment status from Tabby: %s", status))
             _logger.error('Transaction %s marked as error due to unknown status: %s', self.reference, status)
         return True
 
@@ -475,9 +546,10 @@ class PaymentTransaction(models.Model):
 
         _logger.info('Tabby cron. Total transactions: %s', len(txs))
 
-        for tx in txs:
-            tx._tabby_update_payment_status()
-			self.env.cr.commit()
+        try:
+            for tx in txs:
+                tx._tabby_update_payment_status()
+                self.env.cr.commit()
         except Exception as e:
             self.env.cr.rollback()
             _logger.exception('Tabby cron failed for transaction %s: %s', tx.reference, e)

@@ -190,11 +190,14 @@ class PaymentProvider(models.Model):
 
         return res
 
+    @api.model
     def cron_check_webhooks(self):
-        for provider in self:
-            if provider.code == 'tabby':
-                    if self.state in ['enabled', 'test']:
-                        provider._register_webhooks()
+        providers = self.search([
+            ('code', '=', 'tabby'),
+            ('state', 'in', ['enabled', 'test']),
+        ])
+        for provider in providers:
+            provider._register_webhooks()
 
     def _register_webhooks(self):
         url = f"{self.env['ir.config_parameter'].sudo().get_param('web.base.url')}/payment/tabby/webhook"
