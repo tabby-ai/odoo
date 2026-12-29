@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<odoo noupdate="1">
+<odoo>
+    <data noupdate="1">
     <record id="payment_method_tabby_installments" model="payment.method">
         <field name="name">Pay later with Tabby</field>
         <field name="code">tabby_installments</field>
@@ -25,4 +26,8 @@
             ])]"
         />
     </record>
+    </data>
+
+    <!-- Runs on every upgrade: fixes the stores installed with refunds and manual capture off -->
+    <function model="payment.provider" name="_setup_tabby_payment_methods"/>
 </odoo>
