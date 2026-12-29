@@ -95,7 +95,8 @@ class PaymentTransaction(models.Model):
     def get_payment_object(self, order):
         """ Prepare payment object for Tabby API. """
         return {
-            'amount': self.format(order.currency_id, order.amount_total),
+            # Less than the order total for a down payment
+            'amount': self.format(order.currency_id, self.amount),
             'currency': order.currency_id.name,
             'description': "Sales order #%s" % order.name,
             'order': self.get_order_object(),
@@ -114,7 +115,8 @@ class PaymentTransaction(models.Model):
         return {
             'email': order.partner_id.email,
             'name': order.partner_id.name,
-            'phone': order.partner_id.phone or order.partner_id.mobile,
+            # Odoo 19 has no mobile field
+            'phone': order.partner_id.phone or getattr(order.partner_id, 'mobile', False),
         }
 
     def get_shipping_address_object(self, order):
@@ -532,6 +534,7 @@ class PaymentTransaction(models.Model):
             if self.state in ['draft', 'pending', 'cancel']:
                 self._set_authorized(extra_allowed_states=('cancel',))
                 _logger.info('Transaction %s marked as authorized.', self.reference)
+                self.env.ref('payment.cron_post_process_payment_tx')._trigger()
             # A capture that failed before is sent again: reference_id makes it idempotent
             if req_type == 'update' and self.state == 'authorized' and not self.provider_id.capture_manually:
                 try:

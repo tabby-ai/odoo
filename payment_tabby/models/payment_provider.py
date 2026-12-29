@@ -55,6 +55,16 @@ class PaymentProvider(models.Model):
             _logger.info(f"Dynamically configuring version-specific fields for Tabby: {list(vals.keys())}")
             method.sudo().write(vals)
 
+    @api.model
+    def _setup_tabby_crons(self):
+        if 'numbercall' not in self.env['ir.cron']._fields:
+            return
+        for name in ('ir_cron_tabby_check_pending', 'ir_cron_tabby_check_webhooks'):
+            cron = self.env.ref(f'payment_tabby.{name}', raise_if_not_found=False)
+            if cron:
+                # Odoo disables a cron that has no calls left, enable it again
+                cron.sudo().write({'numbercall': -1, 'active': cron.active or not cron.numbercall})
+
     code = fields.Selection(
         selection_add=[('tabby', "Tabby")], ondelete={'tabby': 'set default'})
 
@@ -123,6 +133,8 @@ class PaymentProvider(models.Model):
 
     def _get_supported_currencies(self):
         """Override to limit the dropdown to a specific list of currencies."""
+        if self.code != 'tabby':
+            return super()._get_supported_currencies()
         # Call super to get the standard list if needed, or define your own
         supported_codes = list(const.COUNTRY_MAP.values())
         return self.env['res.currency'].search([
@@ -202,7 +214,8 @@ class PaymentProvider(models.Model):
 
     def _register_webhooks(self):
         url = f"{self.env['ir.config_parameter'].sudo().get_param('web.base.url')}/payment/tabby/webhook"
-        enabled = self.available_currency_ids.mapped('name')
+        # Empty when the currencies were enabled after the module installation
+        enabled = (self.available_currency_ids or self._get_supported_currencies()).mapped('name')
         mcodes = [k for k, v in const.COUNTRY_MAP.items() if v in enabled]
 
         _logger.info('Registering webhooks for Tabby provider: %s, mcodes: %s with URL: %s', self.name, mcodes, url)
