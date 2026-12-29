@@ -26,7 +26,8 @@ class PaymentProvider(models.Model):
     def _setup_tabby_payment_methods(self):
         """Safely updates Tabby payment methods with version-specific capabilities without crashing"""
         # Find the payment method record created by your XML data file
-        method = self.env['payment.method'].search([('code', '=', 'tabby_installments')], limit=1)
+        # The method is inactive until the provider is enabled
+        method = self.env['payment.method'].with_context(active_test=False).search([('code', '=', 'tabby_installments')], limit=1)
         if not method:
             return
 
@@ -190,11 +191,14 @@ class PaymentProvider(models.Model):
 
         return res
 
+    @api.model
     def cron_check_webhooks(self):
-        for provider in self:
-            if provider.code == 'tabby':
-                    if self.state in ['enabled', 'test']:
-                        provider._register_webhooks()
+        providers = self.search([
+            ('code', '=', 'tabby'),
+            ('state', 'in', ['enabled', 'test']),
+        ])
+        for provider in providers:
+            provider._register_webhooks()
 
     def _register_webhooks(self):
         url = f"{self.env['ir.config_parameter'].sudo().get_param('web.base.url')}/payment/tabby/webhook"
