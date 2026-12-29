@@ -26,7 +26,8 @@ class PaymentProvider(models.Model):
     def _setup_tabby_payment_methods(self):
         """Safely updates Tabby payment methods with version-specific capabilities without crashing"""
         # Find the payment method record created by your XML data file
-        method = self.env['payment.method'].search([('code', '=', 'tabby_installments')], limit=1)
+        # The method is inactive until the provider is enabled
+        method = self.env['payment.method'].with_context(active_test=False).search([('code', '=', 'tabby_installments')], limit=1)
         if not method:
             return
 

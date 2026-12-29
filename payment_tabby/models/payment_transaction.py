@@ -314,6 +314,7 @@ class PaymentTransaction(models.Model):
             target_tx._get_tabby_capture_data(amount_to_capture),
         )
 
+        self._tabby_check_response(response)
         target_tx._apply_updates({'type': 'capture', 'response': response})
         return capture_tx
 
@@ -371,6 +372,7 @@ class PaymentTransaction(models.Model):
             }
         )
 
+        self._tabby_check_response(response)
         target_tx._apply_updates({'type': 'refund', 'response': response})
         return refund_tx
 
@@ -393,11 +395,23 @@ class PaymentTransaction(models.Model):
         api = TabbyAPI.TabbyAPI(provider=target_tx.provider_id, transaction=target_tx)
         response = api.close(tabby_payment_id)
 
+        self._tabby_check_response(response)
         target_tx._apply_updates({'type': 'void', 'response': response})
         return void_tx
 
+    @api.model
+    def _tabby_check_response(self, response):
+        if response.get('status') == 'error':
+            raise ValidationError(_("Tabby error: %s", response.get('error') or response.get('message') or ''))
+
+    def _tabby_check_amount(self, operation):
+        """ For a used reference_id Tabby returns the first capture or refund, whatever amount is sent. """
+        if self.currency_id.compare_amounts(float(operation.get('amount') or 0), abs(self.amount)) != 0:
+            raise ValidationError(_("Tabby already processed %s with this reference. Check the payment in the Tabby merchant dashboard.", operation.get('amount')))
+
     def _tabby_update_payment_status(self):
         """ Retrieve payment status from Tabby API. """
+        self.ensure_one()
         api = TabbyAPI.TabbyAPI(provider=self.provider_id, transaction=self)
         payment = api.get_payment(self.provider_reference)
 
@@ -483,6 +497,7 @@ class PaymentTransaction(models.Model):
                 if not refunds:
                     self._set_error(_("Tabby refund response did not match reference %s.", self.reference))
                     return
+                self._tabby_check_amount(refunds[0])
                 self.provider_reference = refunds[0].get('id')
                 self._set_done()
                 self.env.ref('payment.cron_post_process_payment_tx')._trigger()
@@ -497,6 +512,7 @@ class PaymentTransaction(models.Model):
                 if not captures:
                     self._set_error(_("Tabby capture response did not match reference %s.", self.reference))
                     return
+                self._tabby_check_amount(captures[0])
                 if not self.provider_reference:
                     self.provider_reference = captures[0].get('id')
                 self._set_done()
@@ -512,16 +528,18 @@ class PaymentTransaction(models.Model):
                 self._set_pending()
                 _logger.info('Transaction %s marked as pending.', self.reference)
         elif status == 'AUTHORIZED':
-            if self.state in ['draft', 'pending']:
-                self._set_authorized()
+            # 'cancel': the customer left the Tabby page, then came back to it and paid
+            if self.state in ['draft', 'pending', 'cancel']:
+                self._set_authorized(extra_allowed_states=('cancel',))
                 _logger.info('Transaction %s marked as authorized.', self.reference)
-                if (not self.provider_id.capture_manually):
+            # A capture that failed before is sent again: reference_id makes it idempotent
+            if req_type == 'update' and self.state == 'authorized' and not self.provider_id.capture_manually:
+                try:
                     self._send_capture_request()
+                except ValidationError as e:
+                    _logger.error('Capture of transaction %s failed, the cron will retry: %s', self.reference, e)
         elif status == 'CLOSED':
-            if self.state in ['draft', 'pending', 'authorized']:
-                self._set_done()
-                _logger.info('Transaction %s marked as done.', self.reference)
-                self.env.ref('payment.cron_post_process_payment_tx')._trigger()
+            self._tabby_apply_closed(payment)
         elif status == 'REJECTED':
             error_msg = _("Sorry, Tabby is unable to approve this purchase. Please use an alternative payment method for your order.")
             self._set_error(error_msg)
@@ -535,24 +553,48 @@ class PaymentTransaction(models.Model):
             _logger.error('Transaction %s marked as error due to unknown status: %s', self.reference, status)
         return True
 
+    def _tabby_apply_closed(self, payment):
+        """ CLOSED means paid only if the payment was captured: a cancelled payment is CLOSED too. """
+        captured = sum(float(c.get('amount') or 0) for c in payment.get('captures') or [])
+        if self.currency_id.is_zero(captured):
+            self._set_canceled(_("The payment was cancelled in Tabby."))
+        elif self.currency_id.compare_amounts(captured, float(payment.get('amount') or 0)) < 0:
+            self._set_error(_("Tabby closed the payment after a partial capture of %s.", captured))
+        else:
+            self._set_done(extra_allowed_states=('cancel',))
+        _logger.info('Transaction %s is closed in Tabby, new state: %s.', self.reference, self.state)
+        self.env.ref('payment.cron_post_process_payment_tx')._trigger()
+
+    def _tabby_is_open(self):
+        """ Whether Tabby may still change the state of the transaction. """
+        self.ensure_one()
+        # Partial captures made in Odoo update the transaction themselves
+        return self.state in ('draft', 'pending', 'cancel') or (
+            self.state == 'authorized'
+            and not self.child_transaction_ids.filtered(lambda child: child.state in ('draft', 'done'))
+        )
+
     @api.model
     def _cron_tabby_check_pending(self):
-        time_limit = fields.Datetime.now() - timedelta(minutes=30)
+        # An unpaid payment usually expires within 35 minutes, the longest expiry time is 24 hours
+        time_limit = fields.Datetime.now() - timedelta(hours=25)
         txs = self.search([
             ('provider_code', '=', 'tabby'),
-            ('state', 'in', ['draft', 'pending']),
+            ('provider_reference', '!=', False),
+            ('source_transaction_id', '=', False),
+            ('state', 'in', ['draft', 'pending', 'authorized']),
             ('create_date', '>=', time_limit)
-        ])
+        ]).filtered(lambda tx: tx._tabby_is_open())
 
         _logger.info('Tabby cron. Total transactions: %s', len(txs))
 
-        try:
-            for tx in txs:
+        for tx in txs:
+            try:
                 tx._tabby_update_payment_status()
                 self.env.cr.commit()
-        except Exception as e:
-            self.env.cr.rollback()
-            _logger.exception('Tabby cron failed for transaction %s: %s', tx.reference, e)
+            except Exception as e:
+                self.env.cr.rollback()
+                _logger.exception('Tabby cron failed for transaction %s: %s', tx.reference, e)
 
     def format(self, currency, amount):
         return f"{amount:.{currency.decimal_places}f}"

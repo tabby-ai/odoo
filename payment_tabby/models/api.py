@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import requests
 
+from odoo import _
 from odoo.addons.payment import utils as payment_utils
 
 _logger = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ class TabbyAPI:
             headers["X-Merchant-Code"] = mcode
         return headers
 
-    def _request(self, method, endpoint, data=None, mcode=None):
+    def _request(self, method, endpoint, data=None, mcode=None, retry=False):
 
         if not self.secret_key:
             return {'status':'error', 'message': f"No secret key configured"}
@@ -77,23 +78,34 @@ class TabbyAPI:
             DataDog.ddlog(self.env, 'info', 'api call', data=log_data);
         except requests.exceptions.RequestException as e:
             _logger.error('Tabby API Request Failed: %s', e)
+            # No response on a timeout or a connection error
+            response = e.response
             rjson = None
-            try:
-                rjson = response.json()
-            except json.JSONDecodeError:
-                pass
+            if response is not None:
+                try:
+                    rjson = response.json()
+                except ValueError:
+                    pass
             log_data = {
                 "request.url" : url,
                 "request.body" : data,
                 "request.method" : method,
-                "response.body" : rjson or response.text,
-                "response.status" : response.status_code,
-                "response.error" : ''
+                "response.body" : (rjson or response.text) if response is not None else None,
+                "response.status" : response.status_code if response is not None else None,
+                "response.error" : str(e)
             }
             if mcode:
                 log_data["X-Merchant-Code"] = mcode
             DataDog.ddlog(self.env, 'info', 'api call', data=log_data);
-            return rjson or {"status": "error", "message": str(e)}
+            if response is None:
+                if retry:
+                    result = self._request(method, endpoint, data=data, mcode=mcode)
+                    if result.get('status') != 'error':
+                        return result
+                    return {"status": "error", "message": _("No answer from Tabby. Check the payment in the Tabby merchant dashboard before you try again.")}
+                return {"status": "error", "message": _("Unable to connect to Tabby at the moment. Please try again or use an alternative payment method.")}
+            error = rjson if isinstance(rjson, dict) else {"message": str(e)}
+            return {**error, "status": "error"}
 
         try:
             return response.json()
@@ -107,11 +119,13 @@ class TabbyAPI:
     def get_payment(self, payment_id):
         return self._request("GET", f'v2/payments/{payment_id}')
 
+    # Captures and refunds are safe to retry: Tabby processes a reference_id only once
+
     def capture(self, payment_id, data):
-        return self._request("POST", f'v2/payments/{payment_id}/captures', data=data);
+        return self._request("POST", f'v2/payments/{payment_id}/captures', data=data, retry=True);
 
     def refund(self, payment_id, data):
-        return self._request("POST", f'v2/payments/{payment_id}/refunds', data=data);
+        return self._request("POST", f'v2/payments/{payment_id}/refunds', data=data, retry=True);
 
     def close(self, payment_id):
         return self._request("POST", f'v2/payments/{payment_id}/close');
