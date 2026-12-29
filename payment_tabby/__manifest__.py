@@ -1,6 +1,6 @@
 {
     'name': "Payment Provider: Tabby",
-    'version': '19.0.2.2.3',
+    'version': '19.0.2.3.0',
     'category': 'Accounting/Payment Providers',
     'sequence': 350,
     'summary': "Tabby payment provider",
