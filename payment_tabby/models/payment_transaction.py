@@ -568,6 +568,27 @@ class PaymentTransaction(models.Model):
         _logger.info('Transaction %s is closed in Tabby, new state: %s.', self.reference, self.state)
         self.env.ref('payment.cron_post_process_payment_tx')._trigger()
 
+    def _post_process(self):
+        self._tabby_lock()
+        return super()._post_process()
+
+    def _finalize_post_processing(self):
+        """ Same as _post_process, for Odoo 17. """
+        self._tabby_lock()
+        return super()._finalize_post_processing()
+
+    def _tabby_lock(self):
+        """ Let only one process confirm the order: the cron or /payment/status.
+
+        The other one gets a database error before it changes anything, and Odoo tries again later.
+        """
+        tabby_txs = self.filtered(lambda tx: tx.provider_code == 'tabby')
+        if tabby_txs:
+            self.env.cr.execute(
+                'SELECT id FROM payment_transaction WHERE id IN %s FOR NO KEY UPDATE NOWAIT',
+                [tuple(tabby_txs.ids)], log_exceptions=False,
+            )
+
     def _tabby_is_open(self):
         """ Whether Tabby may still change the state of the transaction. """
         self.ensure_one()
