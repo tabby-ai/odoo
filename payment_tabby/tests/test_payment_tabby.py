@@ -1,10 +1,13 @@
 from unittest.mock import patch
 
 import requests
+from psycopg2 import OperationalError
+from psycopg2.errors import LockNotAvailable
 
 from odoo.exceptions import ValidationError
 from odoo.http import root
 from odoo.tests import tagged
+from odoo.addons.payment.models.payment_transaction import PaymentTransaction
 from odoo.addons.payment.tests.common import PaymentCommon
 from odoo.addons.payment.tests.http_common import PaymentHttpCommon
 
@@ -97,6 +100,17 @@ class TestTabbyStatus(TabbyCommon):
             self.assertEqual(self._update(self._tabby_tx()), 'authorized')
         self.assertTrue(trigger.called)
         self.assertEqual(self._count('captures'), 0)
+
+    def test_order_is_confirmed_by_one_process(self):
+        tx = self._tabby_tx('done')
+        name = '_post_process' if hasattr(PaymentTransaction, '_post_process') else '_finalize_post_processing'
+        with patch.object(type(tx), '_tabby_lock', side_effect=LockNotAvailable):
+            with self.assertRaises(OperationalError):
+                getattr(tx, name)()
+        self.assertFalse(tx.is_post_processed)
+        with patch.object(type(tx), '_tabby_lock', autospec=True, side_effect=type(tx)._tabby_lock) as lock:
+            getattr(tx, name)()
+        self.assertTrue(lock.called)
 
     def test_closed_by_tabby_auto_capture(self):
         self.payment = self._payment('CLOSED', captures=[('100.00', '')])
