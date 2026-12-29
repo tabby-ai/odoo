@@ -41,7 +41,7 @@ class TabbyController(http.Controller):
         if tx_sudo.state in ('draft', 'pending'):
             tx_sudo._tabby_update_payment_status()
         if tx_sudo.state in ('authorized', 'done'):
-            return request.redirect('/shop/payment/validate')
+            return request.redirect('/payment/status')
 
         # Tabby may still answer CREATED right after a cancel. If the customer pays later,
         # the webhook or the success redirect restores the canceled transaction.
@@ -77,7 +77,7 @@ class TabbyController(http.Controller):
         if tx_sudo._tabby_is_open():
             tx_sudo._tabby_update_payment_status()
 
-        return request.redirect('/shop/payment/validate')
+        return request.redirect('/payment/status')
 
     def _process_webhook_payload(self, webhook):
         """ Handle Tabby webhook notifications. """

@@ -93,7 +93,9 @@ class TestTabbyStatus(TabbyCommon):
     def test_authorized_manual_capture(self):
         self.tabby.capture_manually = True
         self.payment = self._payment('AUTHORIZED')
-        self.assertEqual(self._update(self._tabby_tx()), 'authorized')
+        with patch.object(type(self.env['ir.cron']), '_trigger') as trigger:
+            self.assertEqual(self._update(self._tabby_tx()), 'authorized')
+        self.assertTrue(trigger.called)
         self.assertEqual(self._count('captures'), 0)
 
     def test_closed_by_tabby_auto_capture(self):
@@ -156,6 +158,49 @@ class TestTabbyStatus(TabbyCommon):
         self.env['payment.transaction']._cron_tabby_check_pending()
         self.assertEqual(tx.state, 'error')
         self.assertEqual(self._count('get'), 1)
+
+    def test_crons_run_without_a_limit(self):
+        for name in ('ir_cron_tabby_check_pending', 'ir_cron_tabby_check_webhooks'):
+            cron = self.env.ref(f'payment_tabby.{name}')
+            self.assertTrue(cron.active)
+            if 'numbercall' in cron._fields:
+                self.assertEqual(cron.numbercall, -1)
+
+    def test_exhausted_cron_is_enabled_again(self):
+        cron = self.env.ref('payment_tabby.ir_cron_tabby_check_pending')
+        if 'numbercall' not in cron._fields:
+            self.skipTest('Odoo 17 only')
+        for numbercall, expected in ((0, True), (-1, False)):
+            cron.write({'active': False, 'numbercall': numbercall})
+            self.env['payment.provider']._setup_tabby_crons()
+            self.assertEqual((cron.active, cron.numbercall), (expected, -1))
+
+    def test_currencies_of_other_providers(self):
+        currencies = self.dummy_provider._get_supported_currencies()
+        self.assertIn(self.env.ref('base.USD'), currencies)
+        self.assertNotIn(self.env.ref('base.USD'), self.tabby._get_supported_currencies())
+
+    def test_buyer_without_a_phone(self):
+        self.partner.phone = False
+        order = self.env['sale.order'].create({'partner_id': self.partner.id})
+        self.assertFalse(self._tabby_tx(sale_order_ids=[(6, 0, order.ids)]).get_buyer_object(order)['phone'])
+
+    def test_down_payment_amount(self):
+        order = self.env['sale.order'].create({
+            'partner_id': self.partner.id,
+            'order_line': [(0, 0, {'product_id': self.env['product.product'].create({'name': 'Test', 'list_price': 100}).id})],
+        })
+        tx = self._tabby_tx(amount=30, sale_order_ids=[(6, 0, order.ids)])
+        payment = tx.get_payment_object(order)
+        self.assertEqual(payment['amount'], '30.00')
+        self.assertEqual(payment['order_history'], [])
+
+    def test_webhooks_without_available_currencies(self):
+        self.tabby.available_currency_ids = False
+        codes = []
+        with patch.object(TabbyAPI, 'register_webhooks', lambda api, webhook_url, mcodes: codes.extend(mcodes)):
+            self.tabby._register_webhooks()
+        self.assertIn('AE', codes)
 
     def test_partial_captures(self):
         self.tabby.capture_manually = True
@@ -256,7 +301,7 @@ class TestTabbyRoutes(TabbyCommon, PaymentHttpCommon):
             with self.subTest(result):
                 tx = self._tabby_tx(reference=result)
                 self.payment = self._payment('AUTHORIZED')
-                self.assertTrue(self._return(result).endswith('/shop/payment/validate'))
+                self.assertTrue(self._return(result).endswith('/payment/status'))
                 self.assertEqual(tx.state, 'done')
                 tx.provider_reference = False
 
@@ -268,7 +313,7 @@ class TestTabbyRoutes(TabbyCommon, PaymentHttpCommon):
     def test_success_after_cancel(self):
         tx = self._tabby_tx('cancel')
         self.payment = self._payment('AUTHORIZED')
-        self._return('success')
+        self.assertTrue(self._return('success').endswith('/payment/status'))
         self.assertEqual(tx.state, 'done')
 
     def test_failure_without_a_final_status(self):
